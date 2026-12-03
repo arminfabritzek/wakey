@@ -54,11 +54,15 @@ error() { log 3 "$*"; }
 
 # ---------- helpers ----------
 
-is_uint() {
+# is_num VALUE [MAXDIGITS]: a plain decimal number without leading zeros
+# and with at most MAXDIGITS (default 6) digits. This keeps every numeric
+# comparison below far from overflow and never lets $(( )) see octal.
+is_num() {
 	case ${1:-} in
-	'' | *[!0-9]*) return 1 ;;
-	*) return 0 ;;
+	0) return 0 ;;
+	'' | 0* | *[!0-9]*) return 1 ;;
 	esac
+	[ "${#1}" -le "${2:-6}" ]
 }
 
 trim() {
@@ -112,20 +116,20 @@ load_config() {
 
 validate_config() {
 	local rc=0 p
-	if ! is_uint "$IDLE_CHECKS" || [ "$IDLE_CHECKS" -lt 1 ]; then
+	if ! is_num "$IDLE_CHECKS" || [ "$IDLE_CHECKS" -lt 1 ]; then
 		error "IDLE_CHECKS must be a positive integer, got '$IDLE_CHECKS'"
 		rc=1
 	fi
-	if ! is_uint "$MIN_UPTIME_MIN"; then
+	if ! is_num "$MIN_UPTIME_MIN"; then
 		error "MIN_UPTIME_MIN must be a non-negative integer, got '$MIN_UPTIME_MIN'"
 		rc=1
 	fi
-	if ! is_uint "$GPU_UTIL_MAX" || [ "$GPU_UTIL_MAX" -lt 1 ] || [ "$GPU_UTIL_MAX" -gt 100 ]; then
+	if ! is_num "$GPU_UTIL_MAX" || [ "$GPU_UTIL_MAX" -lt 1 ] || [ "$GPU_UTIL_MAX" -gt 100 ]; then
 		error "GPU_UTIL_MAX must be an integer from 1 to 100, got '$GPU_UTIL_MAX'"
 		rc=1
 	fi
 	for p in $KEEPAWAKE_PORTS; do
-		if ! is_uint "$p" || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+		if ! is_num "$p" || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
 			error "KEEPAWAKE_PORTS contains an invalid port '$p'"
 			rc=1
 		fi
@@ -161,8 +165,8 @@ read_counter() {
 	if [ -r "$COUNTER_FILE" ]; then
 		IFS= read -r c <"$COUNTER_FILE" || true
 	fi
-	if is_uint "$c"; then
-		printf '%s' "$((10#$c))"
+	if is_num "$c"; then
+		printf '%s' "$c"
 	else
 		printf '0'
 	fi
@@ -197,11 +201,12 @@ check_uptime() {
 		return 2
 	fi
 	up=${up%%.*}
-	if ! is_uint "$up"; then
+	if ! is_num "$up" 10; then
 		REASON="unexpected content in $UPTIME_FILE"
 		return 2
 	fi
-	if [ "$up" -lt $((MIN_UPTIME_MIN * 60)) ]; then
+	# Written so that a failing comparison counts as "not idle".
+	if ! [ "$up" -ge $((MIN_UPTIME_MIN * 60)) ]; then
 		REASON="uptime $((up / 60)) min is below MIN_UPTIME_MIN=$MIN_UPTIME_MIN"
 		return 1
 	fi
@@ -294,11 +299,11 @@ check_gpu() {
 	fi
 	while IFS= read -r line; do
 		util=$(trim "$line")
-		if ! is_uint "$util"; then
+		if ! is_num "$util" 3; then
 			REASON="GPU $i utilisation is '$util', not a number"
 			return 2
 		fi
-		if [ "$util" -ge "$GPU_UTIL_MAX" ]; then
+		if ! [ "$util" -lt "$GPU_UTIL_MAX" ]; then
 			REASON="GPU $i utilisation ${util}% is not below GPU_UTIL_MAX=${GPU_UTIL_MAX}%"
 			return 1
 		fi
@@ -355,7 +360,8 @@ main() {
 
 	local count
 	count=$(($(read_counter) + 1))
-	if [ "$count" -lt "$IDLE_CHECKS" ]; then
+	# Written so that a failing comparison never reaches ACTION.
+	if ! [ "$count" -ge "$IDLE_CHECKS" ]; then
 		if ! write_counter "$count"; then
 			error "cannot write $COUNTER_FILE"
 			return 1

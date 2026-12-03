@@ -188,6 +188,13 @@ docker compose up -d
 docker compose logs -f
 ```
 
+The image `ghcr.io/arminfabritzek/wakey` exists only after the first release
+tag. Until then, or if you prefer to build from source, replace the `image:`
+line in `docker-compose.yml` with `build: ../proxy` (path to this repo's
+`proxy/` directory). While the repository is private, the package is private
+too; pulling it requires `docker login ghcr.io` with a token that has
+`read:packages`.
+
 Then point your clients at `LISTEN_ADDR` instead of the GPU machine.
 Each container runs one forward; copy the service block (with its own env
 file) for another port.

@@ -8,8 +8,10 @@
 # block with its own env file.
 services:
   wakey-ollama:
-    image: ghcr.io/arminfabritzek/wakey:latest # better: pin a version tag or digest
-    # build: ../proxy                          # or build it yourself from source
+    # Published by the release workflow on v* tags (pin a version or digest).
+    # Until a release exists, or to build from source, use the build line.
+    image: ghcr.io/arminfabritzek/wakey:latest
+    # build: ../proxy
     container_name: wakey-ollama
     restart: unless-stopped
     env_file: .env

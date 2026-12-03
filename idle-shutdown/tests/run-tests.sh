@@ -174,13 +174,19 @@ test_corrupt_counter_starts_over() {
 	assert_counter 1
 }
 
-test_leading_zero_counter() {
-	mkdir -p "$STATE"
-	echo "08" >"$STATE/idle-count"
-	conf IDLE_CHECKS 12
-	run_check
-	assert_rc 0
-	assert_out "idle (9/12)"
+test_odd_counter_values_start_over() {
+	local v
+	for v in 08 99999999999999999999 -3; do
+		setup "$CURRENT ($v)"
+		mkdir -p "$STATE"
+		echo "$v" >"$STATE/idle-count"
+		conf DRY_RUN 0
+		conf IDLE_CHECKS 3
+		run_check
+		assert_rc 0
+		assert_out "idle (1/3)"
+		assert_no_systemctl
+	done
 }
 
 # ---------- wod-idle-check: each condition keeps it awake ----------
@@ -281,6 +287,13 @@ test_second_gpu_busy_keeps_awake() {
 	assert_out "GPU 1 utilisation 12%"
 }
 
+test_gpu_huge_utilisation_is_not_idle() {
+	export MOCK_GPU_UTIL='99999999999999999999\n'
+	run_check
+	assert_out "check failed, treating as NOT idle: GPU 0 utilisation is '99999999999999999999'"
+	assert_counter 0
+}
+
 test_gpu_na_is_not_idle() {
 	prime_counter
 	export MOCK_GPU_UTIL='[N/A]\n'
@@ -357,6 +370,24 @@ test_unknown_action_rejected() {
 	assert_rc 1
 	assert_out "ACTION must be 'poweroff' or 'suspend'"
 	assert_no_systemctl
+}
+
+test_huge_or_octal_numbers_never_act() {
+	# Values that overflow or look octal must be rejected, not slip past
+	# a failing numeric comparison.
+	local kv
+	for kv in IDLE_CHECKS=99999999999999999999 GPU_UTIL_MAX=99999999999999999999 \
+		MIN_UPTIME_MIN=99999999999999999999 MIN_UPTIME_MIN=08 IDLE_CHECKS=010 \
+		KEEPAWAKE_PORTS=99999999999999999999; do
+		setup "$CURRENT ($kv)"
+		conf DRY_RUN 0
+		conf IDLE_CHECKS 1
+		conf "${kv%%=*}" "${kv#*=}"
+		run_check # in an otherwise idle world
+		assert_rc 1
+		assert_out "treating machine as NOT idle"
+		assert_no_systemctl
+	done
 }
 
 test_trailing_comment_is_invalid_not_ignored() {
