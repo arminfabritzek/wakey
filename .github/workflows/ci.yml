@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_call: # reused by release.yml before an image is published
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go (vet, test)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: proxy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: proxy/go.mod
+          cache: false # standard library only, nothing to cache
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "not gofmt'ed:"; echo "$unformatted"; exit 1; fi
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test -race -count=1 ./...
+
+  shell:
+    name: Shell (shellcheck, script tests)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -x \
+            idle-shutdown/wod-idle-check idle-shutdown/wod-stay-awake \
+            idle-shutdown/install.sh idle-shutdown/uninstall.sh \
+            idle-shutdown/tests/run-tests.sh idle-shutdown/tests/mocks/*
+      - name: script tests
+        run: bash idle-shutdown/tests/run-tests.sh
+
+  repo:
+    name: Repo hygiene (no real addresses, compose file valid)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: only documentation addresses
+        run: |
+          # IPv4 addresses must be documentation (RFC 5737), loopback or
+          # wildcard; MAC addresses must be the RFC 7042 documentation range.
+          bad=$(git ls-files -z | xargs -0 grep -nIoE '([0-9]{1,3}\.){3}[0-9]{1,3}' \
+            | grep -vE ':(192\.0\.2|198\.51\.100|203\.0\.113)\.[0-9]{1,3}$|:127\.[0-9.]+$|:0\.0\.0\.0$' || true)
+          bad_mac=$(git ls-files -z | xargs -0 grep -nIoiE '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' \
+            | grep -viE ':00[:-]00[:-]5e[:-]00[:-]53[:-][0-9a-f]{2}$' || true)
+          if [ -n "$bad$bad_mac" ]; then
+            echo "non-documentation addresses found:"; echo "$bad"; echo "$bad_mac"; exit 1
+          fi
+      - name: docker compose config
+        working-directory: examples
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+
+  image:
+    name: Container image (build only, amd64 + arm64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: proxy
+          platforms: linux/amd64,linux/arm64
+          push: false

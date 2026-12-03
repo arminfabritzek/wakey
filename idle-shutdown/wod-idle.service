@@ -1,0 +1,18 @@
+[Unit]
+Description=wakey: power off or suspend after a period of real idleness
+Documentation=https://github.com/arminfabritzek/wakey
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wod-idle-check
+SyslogIdentifier=wod-idle-check
+# The consecutive-idle counter lives in /run/wakey (tmpfs). Keep it
+# between runs; it is cleared on reboot.
+RuntimeDirectory=wakey
+RuntimeDirectoryPreserve=yes
+# Hardening. The check only reads system state, talks to Ollama on
+# localhost and asks systemd to power off or suspend.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes

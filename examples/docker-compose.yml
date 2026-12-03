@@ -1,0 +1,31 @@
+# wakey proxy on the always-on host (e.g. a NAS).
+#
+#   cp .env.example .env    # then edit .env
+#   docker compose up -d
+#   docker compose logs -f
+#
+# One forward per container: to forward a second service, copy the service
+# block with its own env file.
+services:
+  wakey-ollama:
+    image: ghcr.io/arminfabritzek/wakey:latest # better: pin a version tag or digest
+    # build: ../proxy                          # or build it yourself from source
+    container_name: wakey-ollama
+    restart: unless-stopped
+    env_file: .env
+    # Required: the Wake-on-LAN broadcast must leave on the LAN interface,
+    # which does not work from Docker's bridge network.
+    network_mode: host
+    # Hardening. The proxy writes nothing to disk and needs no capabilities
+    # (keep LISTEN_ADDR on a port >= 1024).
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 128m
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

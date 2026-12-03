@@ -1,0 +1,12 @@
+# Local configuration with real addresses must never be committed.
+.env
+*.env.local
+
+# Build output
+/proxy/wakey-proxy
+/proxy/wakey
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/

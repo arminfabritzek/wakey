@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Test mock for ss: prints $MOCK_SS (escape sequences allowed).
+if [ "$*" != "-Htn state established" ]; then
+	echo "mock ss: unexpected arguments: $*" >&2
+	exit 1
+fi
+printf '%b' "${MOCK_SS-}"

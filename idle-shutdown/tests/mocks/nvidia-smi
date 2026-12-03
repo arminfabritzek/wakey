@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Test mock for nvidia-smi: $MOCK_GPU_UTIL (one line per GPU) and
+# $MOCK_GPU_APPS (compute processes). MOCK_NVSMI_FAIL=1 simulates a
+# driver error.
+if [ "${MOCK_NVSMI_FAIL:-0}" = 1 ]; then
+	echo "NVIDIA-SMI has failed because it couldn't communicate with the NVIDIA driver." >&2
+	exit 9
+fi
+case "$*" in
+*--query-gpu=utilization.gpu*) printf '%b' "${MOCK_GPU_UTIL-}" ;;
+*--query-compute-apps=*) printf '%b' "${MOCK_GPU_APPS-}" ;;
+*)
+	echo "mock nvidia-smi: unexpected arguments: $*" >&2
+	exit 1
+	;;
+esac

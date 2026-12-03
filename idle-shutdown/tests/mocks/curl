@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Test mock for curl: prints $MOCK_OLLAMA_PS, or fails if MOCK_CURL_FAIL=1.
+printf '%s\n' "$*" >>"${MOCK_CALLS:-/dev/null}.curl"
+if [ "${MOCK_CURL_FAIL:-0}" = 1 ]; then
+	echo "curl: (7) Failed to connect to 127.0.0.1 port 11434: Connection refused" >&2
+	exit 7
+fi
+printf '%s' "${MOCK_OLLAMA_PS-}"

@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# wod-idle-check - power off (or suspend) this machine after a period of
+# real idleness. Run by wod-idle.timer every 5 minutes.
+#
+# The machine counts as idle only if ALL of these hold:
+#   - the stay-awake flag file does not exist
+#   - uptime is at least MIN_UPTIME_MIN minutes
+#   - no established inbound TCP connection on KEEPAWAKE_PORTS
+#   - Ollama /api/ps reports no loaded models
+#   - every GPU is below GPU_UTIL_MAX % and there are no compute processes
+# A check that cannot be evaluated (tool missing, service unreachable,
+# unexpected output) counts as NOT idle. Any non-idle result resets the
+# counter of consecutive idle checks, which lives in /run (tmpfs).
+#
+# Configuration: /etc/wakey/idle.conf (parsed as KEY=VALUE data, never
+# executed). Nothing is ever done unless DRY_RUN=0 is set explicitly.
+#
+# The WAKEY_* environment variables below exist for the test suite only.
+
+set -u -o pipefail
+set -f # no globbing when splitting command output into words
+
+CONF_FILE="${WAKEY_IDLE_CONF:-/etc/wakey/idle.conf}"
+STAY_AWAKE_FLAG="${WAKEY_STAY_AWAKE_FLAG:-/etc/wakey/stay-awake}"
+STATE_DIR="${WAKEY_STATE_DIR:-/run/wakey}"
+UPTIME_FILE="${WAKEY_UPTIME_FILE:-/proc/uptime}"
+COUNTER_FILE="$STATE_DIR/idle-count"
+
+# Built-in defaults; idle.conf overrides them.
+IDLE_CHECKS=6
+MIN_UPTIME_MIN=10
+KEEPAWAKE_PORTS="22 4000"
+OLLAMA_URL="http://127.0.0.1:11434"
+GPU_UTIL_MAX=5
+ACTION=poweroff
+DRY_RUN=1
+
+REASON=""
+
+# ---------- logging (stdout goes to journald under systemd) ----------
+
+log() {
+	local prio=$1
+	shift
+	if [ -n "${JOURNAL_STREAM:-}" ]; then
+		printf '<%s>%s\n' "$prio" "$*" # journald reads the <N> priority prefix
+	else
+		printf '%s\n' "$*"
+	fi
+}
+info() { log 6 "$*"; }
+warn() { log 4 "$*"; }
+error() { log 3 "$*"; }
+
+# ---------- helpers ----------
+
+is_uint() {
+	case ${1:-} in
+	'' | *[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+trim() {
+	local s=$1
+	s=${s#"${s%%[![:space:]]*}"}
+	s=${s%"${s##*[![:space:]]}"}
+	printf '%s' "$s"
+}
+
+# ---------- configuration ----------
+
+load_config() {
+	if [ ! -e "$CONF_FILE" ]; then
+		warn "config $CONF_FILE not found, using built-in defaults (DRY_RUN=1)"
+		return 0
+	fi
+	if [ ! -r "$CONF_FILE" ]; then
+		error "config $CONF_FILE is not readable"
+		return 1
+	fi
+
+	local line key value n=0 rc=0
+	local re_kv='^([A-Z_]+)=(.*)$'
+	local re_dq='^"(.*)"$'
+	local re_sq="^'(.*)'\$"
+	while IFS= read -r line || [ -n "$line" ]; do
+		n=$((n + 1))
+		line=$(trim "$line")
+		case $line in '' | '#'*) continue ;; esac
+		if ! [[ $line =~ $re_kv ]]; then
+			error "$CONF_FILE line $n: expected KEY=VALUE"
+			rc=1
+			continue
+		fi
+		key=${BASH_REMATCH[1]}
+		value=${BASH_REMATCH[2]}
+		if [[ $value =~ $re_dq ]] || [[ $value =~ $re_sq ]]; then
+			value=${BASH_REMATCH[1]}
+		fi
+		case $key in
+		IDLE_CHECKS | MIN_UPTIME_MIN | KEEPAWAKE_PORTS | OLLAMA_URL | GPU_UTIL_MAX | ACTION | DRY_RUN)
+			printf -v "$key" '%s' "$value"
+			;;
+		*)
+			warn "$CONF_FILE line $n: unknown setting $key ignored"
+			;;
+		esac
+	done <"$CONF_FILE"
+	return $rc
+}
+
+validate_config() {
+	local rc=0 p
+	if ! is_uint "$IDLE_CHECKS" || [ "$IDLE_CHECKS" -lt 1 ]; then
+		error "IDLE_CHECKS must be a positive integer, got '$IDLE_CHECKS'"
+		rc=1
+	fi
+	if ! is_uint "$MIN_UPTIME_MIN"; then
+		error "MIN_UPTIME_MIN must be a non-negative integer, got '$MIN_UPTIME_MIN'"
+		rc=1
+	fi
+	if ! is_uint "$GPU_UTIL_MAX" || [ "$GPU_UTIL_MAX" -lt 1 ] || [ "$GPU_UTIL_MAX" -gt 100 ]; then
+		error "GPU_UTIL_MAX must be an integer from 1 to 100, got '$GPU_UTIL_MAX'"
+		rc=1
+	fi
+	for p in $KEEPAWAKE_PORTS; do
+		if ! is_uint "$p" || [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+			error "KEEPAWAKE_PORTS contains an invalid port '$p'"
+			rc=1
+		fi
+	done
+	case $OLLAMA_URL in
+	http://* | https://*) ;;
+	*)
+		error "OLLAMA_URL must start with http:// or https://, got '$OLLAMA_URL'"
+		rc=1
+		;;
+	esac
+	case $ACTION in
+	poweroff | suspend) ;;
+	*)
+		error "ACTION must be 'poweroff' or 'suspend', got '$ACTION'"
+		rc=1
+		;;
+	esac
+	case $DRY_RUN in
+	0 | 1) ;;
+	*)
+		warn "DRY_RUN must be 0 or 1, got '$DRY_RUN': staying in dry-run mode"
+		DRY_RUN=1
+		;;
+	esac
+	return $rc
+}
+
+# ---------- idle counter ----------
+
+read_counter() {
+	local c=""
+	if [ -r "$COUNTER_FILE" ]; then
+		IFS= read -r c <"$COUNTER_FILE" || true
+	fi
+	if is_uint "$c"; then
+		printf '%s' "$((10#$c))"
+	else
+		printf '0'
+	fi
+}
+
+write_counter() {
+	mkdir -p "$STATE_DIR" &&
+		printf '%s\n' "$1" >"$COUNTER_FILE.tmp" &&
+		mv -f "$COUNTER_FILE.tmp" "$COUNTER_FILE"
+}
+
+reset_counter() {
+	if ! write_counter 0; then
+		error "cannot write $COUNTER_FILE"
+	fi
+}
+
+# ---------- checks: return 0 = idle, 1 = busy, 2 = could not check ----------
+
+check_stay_awake() {
+	if [ -e "$STAY_AWAKE_FLAG" ]; then
+		REASON="stay-awake flag $STAY_AWAKE_FLAG is set"
+		return 1
+	fi
+	return 0
+}
+
+check_uptime() {
+	local up=""
+	if ! read -r up _ 2>/dev/null <"$UPTIME_FILE"; then
+		REASON="cannot read $UPTIME_FILE"
+		return 2
+	fi
+	up=${up%%.*}
+	if ! is_uint "$up"; then
+		REASON="unexpected content in $UPTIME_FILE"
+		return 2
+	fi
+	if [ "$up" -lt $((MIN_UPTIME_MIN * 60)) ]; then
+		REASON="uptime $((up / 60)) min is below MIN_UPTIME_MIN=$MIN_UPTIME_MIN"
+		return 1
+	fi
+	return 0
+}
+
+check_ports() {
+	local ports
+	ports=$(trim "$KEEPAWAKE_PORTS")
+	[ -n "$ports" ] || return 0
+	if ! command -v ss >/dev/null 2>&1; then
+		REASON="'ss' not found (package iproute2)"
+		return 2
+	fi
+	local out
+	if ! out=$(ss -Htn state established 2>&1); then
+		REASON="'ss' failed: $out"
+		return 2
+	fi
+	local line field local_addr peer_addr port p
+	while IFS= read -r line; do
+		local_addr=""
+		peer_addr=""
+		# The first field containing ':' is the local address, the second
+		# the peer. This holds with and without ss's State column.
+		for field in $line; do
+			case $field in
+			*:*)
+				if [ -z "$local_addr" ]; then
+					local_addr=$field
+				else
+					peer_addr=$field
+					break
+				fi
+				;;
+			esac
+		done
+		[ -n "$local_addr" ] || continue
+		port=${local_addr##*:}
+		for p in $ports; do
+			if [ "$port" = "$p" ]; then
+				REASON="established connection on port $p from $peer_addr"
+				return 1
+			fi
+		done
+	done <<<"$out"
+	return 0
+}
+
+check_ollama() {
+	if ! command -v curl >/dev/null 2>&1; then
+		REASON="'curl' not found"
+		return 2
+	fi
+	local body compact names
+	if ! body=$(curl -fsS --max-time 5 "${OLLAMA_URL%/}/api/ps" 2>&1); then
+		REASON="Ollama not reachable at $OLLAMA_URL: $body"
+		return 2
+	fi
+	compact=$(printf '%s' "$body" | tr -d ' \t\r\n')
+	case $compact in
+	*'"models":[]'* | *'"models":null'*)
+		return 0
+		;;
+	*'"models":[{'*)
+		names=$(printf '%s' "$compact" | grep -o '"name":"[^"]*"' | cut -d'"' -f4 | tr '\n' ' ')
+		REASON="Ollama has loaded models: $(trim "$names")"
+		return 1
+		;;
+	*)
+		REASON="unexpected response from $OLLAMA_URL/api/ps"
+		return 2
+		;;
+	esac
+}
+
+check_gpu() {
+	if ! command -v nvidia-smi >/dev/null 2>&1; then
+		REASON="'nvidia-smi' not found"
+		return 2
+	fi
+	local out line util i=0
+	if ! out=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>&1); then
+		REASON="nvidia-smi failed: $(trim "$out")"
+		return 2
+	fi
+	if [ -z "$(trim "$out")" ]; then
+		REASON="nvidia-smi reported no GPUs"
+		return 2
+	fi
+	while IFS= read -r line; do
+		util=$(trim "$line")
+		if ! is_uint "$util"; then
+			REASON="GPU $i utilisation is '$util', not a number"
+			return 2
+		fi
+		if [ "$util" -ge "$GPU_UTIL_MAX" ]; then
+			REASON="GPU $i utilisation ${util}% is not below GPU_UTIL_MAX=${GPU_UTIL_MAX}%"
+			return 1
+		fi
+		i=$((i + 1))
+	done <<<"$out"
+
+	if ! out=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>&1); then
+		REASON="nvidia-smi failed: $(trim "$out")"
+		return 2
+	fi
+	while IFS= read -r line; do
+		line=$(trim "$line")
+		case $line in
+		'') ;;
+		[0-9]*)
+			REASON="GPU compute process running: $line"
+			return 1
+			;;
+		*)
+			REASON="unexpected nvidia-smi compute-apps output: $line"
+			return 2
+			;;
+		esac
+	done <<<"$out"
+	return 0
+}
+
+# ---------- main ----------
+
+main() {
+	if ! load_config || ! validate_config; then
+		error "invalid configuration in $CONF_FILE: treating machine as NOT idle"
+		reset_counter
+		return 1
+	fi
+
+	local check rc=0
+	for check in check_stay_awake check_uptime check_ports check_ollama check_gpu; do
+		REASON=""
+		"$check"
+		rc=$?
+		[ "$rc" -eq 0 ] || break
+	done
+
+	if [ "$rc" -eq 1 ]; then
+		info "not idle: $REASON"
+		reset_counter
+		return 0
+	elif [ "$rc" -ne 0 ]; then
+		warn "check failed, treating as NOT idle: $REASON"
+		reset_counter
+		return 0
+	fi
+
+	local count
+	count=$(($(read_counter) + 1))
+	if [ "$count" -lt "$IDLE_CHECKS" ]; then
+		if ! write_counter "$count"; then
+			error "cannot write $COUNTER_FILE"
+			return 1
+		fi
+		info "idle ($count/$IDLE_CHECKS)"
+		return 0
+	fi
+
+	# Reset before acting: after a suspend the machine resumes with the same
+	# uptime and /run, and must not go straight back to sleep.
+	reset_counter
+	if [ "$DRY_RUN" = 0 ]; then
+		info "idle for $count consecutive checks: running 'systemctl $ACTION'"
+		if ! systemctl "$ACTION"; then
+			error "'systemctl $ACTION' failed"
+			return 1
+		fi
+	else
+		info "DRY_RUN: idle for $count consecutive checks, would run 'systemctl $ACTION' (set DRY_RUN=0 in $CONF_FILE to enable)"
+	fi
+	return 0
+}
+
+main "$@"

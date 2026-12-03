@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# wod-stay-awake on|off|status - keep this machine awake regardless of
+# idleness by creating or removing the flag file checked by wod-idle-check.
+#
+# WAKEY_STAY_AWAKE_FLAG exists for the test suite only.
+
+set -eu -o pipefail
+
+FLAG="${WAKEY_STAY_AWAKE_FLAG:-/etc/wakey/stay-awake}"
+
+usage() {
+	echo "usage: wod-stay-awake on|off|status" >&2
+	exit 2
+}
+
+[ $# -eq 1 ] || usage
+
+case $1 in
+on)
+	if ! { mkdir -p "${FLAG%/*}" && printf 'set by %s at %s\n' \
+		"${SUDO_USER:-${USER:-unknown}}" "$(date '+%Y-%m-%d %H:%M:%S %z')" >"$FLAG"; } 2>/dev/null; then
+		echo "cannot write $FLAG (try: sudo wod-stay-awake on)" >&2
+		exit 1
+	fi
+	echo "stay-awake: on (idle shutdown disabled until 'wod-stay-awake off')"
+	;;
+off)
+	if [ -e "$FLAG" ] && ! rm -f "$FLAG" 2>/dev/null; then
+		echo "cannot remove $FLAG (try: sudo wod-stay-awake off)" >&2
+		exit 1
+	fi
+	echo "stay-awake: off (idle shutdown enabled)"
+	;;
+status)
+	if [ -e "$FLAG" ]; then
+		echo "stay-awake: on ($(cat "$FLAG" 2>/dev/null || echo "flag $FLAG"))"
+	else
+		echo "stay-awake: off"
+	fi
+	;;
+*)
+	usage
+	;;
+esac
