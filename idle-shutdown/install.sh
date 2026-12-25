@@ -21,7 +21,7 @@ if [ -z "$DESTDIR" ] && [ "$(id -u)" -ne 0 ]; then
 	exit 1
 fi
 
-for tool in curl ss nvidia-smi; do
+for tool in curl ss loginctl nvidia-smi; do
 	if ! command -v "$tool" >/dev/null 2>&1; then
 		say "WARNING: '$tool' not found; wod-idle-check will treat the machine as NOT idle until it is installed"
 	fi

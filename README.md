@@ -11,8 +11,8 @@ it sits idle. With wakey it can stay powered off:
    does not answer, it wakes it with Wake-on-LAN, holds the connection until
    the service accepts connections, and then forwards the bytes.
 2. **`idle-shutdown/`** runs on the GPU machine. Every 5 minutes a systemd
-   timer checks whether the machine is *really* idle (no model loaded, GPU
-   idle, nobody logged in via SSH or NoMachine). After 30 minutes of
+   timer checks whether the machine is *really* idle (nobody logged in, no
+   model loaded, GPU and CPU idle). After 30 minutes of
    uninterrupted idleness, it powers the machine off (or suspends it).
 
 Design goal: minimal and auditable. The proxy is a few hundred lines of Go
@@ -100,10 +100,31 @@ Only if **all** of these hold at a check:
 | Check | Idle when |
 |---|---|
 | Ollama | `GET $OLLAMA_URL/api/ps` reports no loaded models |
-| Sessions | no established inbound TCP connection on `KEEPAWAKE_PORTS` (default `22 4000`: SSH, NoMachine) |
+| Logins | systemd-logind (`loginctl`) knows no logged-in user session, neither desktop nor SSH |
+| Connections | no established inbound TCP connection on `KEEPAWAKE_PORTS` (default `22 4000`: SSH, NoMachine) |
 | GPU | every GPU's utilisation is below `GPU_UTIL_MAX` % and `nvidia-smi` lists no compute processes |
+| CPU | the average load since the previous check is below `CPU_BUSY_MAX` % of one core (default `50`, i.e. half a core) |
 | Override | the flag file `/etc/wakey/stay-awake` does not exist |
 | Uptime | the machine has been up for at least `MIN_UPTIME_MIN` minutes |
+
+**Logins.** A desktop session counts until you log out, also when it is
+locked, has no program open, or was opened through NoMachine and the
+NoMachine window has been closed. So a desktop you forget to log out of
+keeps the machine on. These do *not* count: the login screen (gdm greeter),
+cron and background sessions, sessions that are closing (logged out, but
+some processes still run), and the helper session NoMachine opens for each
+connection (the connection itself is covered by `KEEPAWAKE_PORTS`).
+
+**CPU.** This catches jobs that run without a connection, for example
+started with `nohup` or in a detached `tmux`. The load is averaged over the
+whole time between two checks and given in percent of *one* core, as in
+`top`: a single busy process is about 100, on any machine. On the reference
+machine (32 threads), desktop, NoMachine connection and system services
+together used about 17 %. Every idle check logs the measured load, so you can
+adjust `CPU_BUSY_MAX`. A job that mostly waits (network, disk, `sleep`) can
+stay below the limit; use `wod-stay-awake on` for those. The first check
+after boot or installation has nothing to compare with and counts as not
+idle.
 
 The number of consecutive idle checks is kept in `/run/wakey/idle-count`
 (tmpfs, cleared on boot). **Any non-idle check resets it.** A check that
@@ -111,7 +132,13 @@ cannot be evaluated counts as *not idle* and the reason is logged. That
 includes Ollama being unreachable, `nvidia-smi` missing or failing, and
 unexpected output. After `IDLE_CHECKS` consecutive idle checks, `ACTION`
 runs, but only if `DRY_RUN=0` is set explicitly. The default is `DRY_RUN=1`,
-which only logs what would happen.
+which only logs what would happen. All checks run every time, and the log
+names every reason for staying awake:
+
+```text
+not idle: logged-in session: 4 (user alice, gdm-password, x11, active)
+not idle: CPU load 512% of one core since the previous check is not below CPU_BUSY_MAX=50%
+```
 
 ## Security model and its limits
 
@@ -238,12 +265,13 @@ It starts in **dry-run mode**. Watch it for a while:
 
 ```sh
 journalctl -u wod-idle.service -f
-# idle (1/6) ... idle (6/6)
+# idle (1/6), CPU load 3% of one core
 # DRY_RUN: idle for 6 consecutive checks, would run 'systemctl poweroff' ...
 ```
 
 When the decisions look right, set `DRY_RUN=0` in `/etc/wakey/idle.conf`. The
-next check picks it up; no restart is needed. Settings in `idle.conf`:
+next check picks it up; no restart is needed. A setting that is missing from
+an existing `idle.conf` uses its default. Settings in `idle.conf`:
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -252,13 +280,14 @@ next check picks it up; no restart is needed. Settings in `idle.conf`:
 | `KEEPAWAKE_PORTS` | `"22 4000"` | established inbound TCP connections on these ports keep the machine awake |
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | where to ask `/api/ps` |
 | `GPU_UTIL_MAX` | `5` | each GPU must be below this utilisation (%) |
+| `CPU_BUSY_MAX` | `50` | average CPU load since the previous check must be below this, in percent of one core (100 = one core fully busy) |
 | `ACTION` | `poweroff` | `poweroff` or `suspend` |
 | `DRY_RUN` | `1` | anything other than exactly `0` only logs |
 
 Keep the machine on for a while, regardless of idleness:
 
 ```sh
-sudo wod-stay-awake on      # e.g. before a long batch job without GPU load
+sudo wod-stay-awake on      # e.g. before a job that mostly waits for the network
 wod-stay-awake status
 sudo wod-stay-awake off
 ```
@@ -283,7 +312,8 @@ concurrent connections sharing one wake cycle; half-close in both directions;
 `ALLOW_CIDRS` (rejected clients neither wake nor reach the target); graceful
 shutdown; and a health check that never triggers a wake.
 
-The script tests replace `curl`, `nvidia-smi`, `ss` and `systemctl` with mocks.
+The script tests replace `curl`, `loginctl`, `nvidia-smi`, `ss` and `systemctl`
+with mocks.
 They run with a `PATH` that contains only the mocks and a few coreutils, so
 the real `systemctl` cannot be reached.
 

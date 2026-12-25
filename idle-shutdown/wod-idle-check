@@ -5,12 +5,16 @@
 # The machine counts as idle only if ALL of these hold:
 #   - the stay-awake flag file does not exist
 #   - uptime is at least MIN_UPTIME_MIN minutes
+#   - no user is logged in (desktop or SSH session known to systemd-logind)
 #   - no established inbound TCP connection on KEEPAWAKE_PORTS
 #   - Ollama /api/ps reports no loaded models
 #   - every GPU is below GPU_UTIL_MAX % and there are no compute processes
+#   - average CPU load since the previous check is below CPU_BUSY_MAX
+# All checks run every time and every reason for staying awake is logged.
 # A check that cannot be evaluated (tool missing, service unreachable,
 # unexpected output) counts as NOT idle. Any non-idle result resets the
-# counter of consecutive idle checks, which lives in /run (tmpfs).
+# counter of consecutive idle checks, which lives in /run (tmpfs) next to
+# the CPU counters of the previous check.
 #
 # Configuration: /etc/wakey/idle.conf (parsed as KEY=VALUE data, never
 # executed). Nothing is ever done unless DRY_RUN=0 is set explicitly.
@@ -24,7 +28,9 @@ CONF_FILE="${WAKEY_IDLE_CONF:-/etc/wakey/idle.conf}"
 STAY_AWAKE_FLAG="${WAKEY_STAY_AWAKE_FLAG:-/etc/wakey/stay-awake}"
 STATE_DIR="${WAKEY_STATE_DIR:-/run/wakey}"
 UPTIME_FILE="${WAKEY_UPTIME_FILE:-/proc/uptime}"
+PROC_STAT="${WAKEY_PROC_STAT:-/proc/stat}"
 COUNTER_FILE="$STATE_DIR/idle-count"
+CPU_SAMPLE_FILE="$STATE_DIR/cpu-sample"
 
 # Built-in defaults; idle.conf overrides them.
 IDLE_CHECKS=6
@@ -32,10 +38,12 @@ MIN_UPTIME_MIN=10
 KEEPAWAKE_PORTS="22 4000"
 OLLAMA_URL="http://127.0.0.1:11434"
 GPU_UTIL_MAX=5
+CPU_BUSY_MAX=50
 ACTION=poweroff
 DRY_RUN=1
 
 REASON=""
+CPU_BUSY="" # set by check_cpu: average load in percent of one core
 
 # ---------- logging (stdout goes to journald under systemd) ----------
 
@@ -103,7 +111,7 @@ load_config() {
 			value=${BASH_REMATCH[1]}
 		fi
 		case $key in
-		IDLE_CHECKS | MIN_UPTIME_MIN | KEEPAWAKE_PORTS | OLLAMA_URL | GPU_UTIL_MAX | ACTION | DRY_RUN)
+		IDLE_CHECKS | MIN_UPTIME_MIN | KEEPAWAKE_PORTS | OLLAMA_URL | GPU_UTIL_MAX | CPU_BUSY_MAX | ACTION | DRY_RUN)
 			printf -v "$key" '%s' "$value"
 			;;
 		*)
@@ -126,6 +134,10 @@ validate_config() {
 	fi
 	if ! is_num "$GPU_UTIL_MAX" || [ "$GPU_UTIL_MAX" -lt 1 ] || [ "$GPU_UTIL_MAX" -gt 100 ]; then
 		error "GPU_UTIL_MAX must be an integer from 1 to 100, got '$GPU_UTIL_MAX'"
+		rc=1
+	fi
+	if ! is_num "$CPU_BUSY_MAX" || [ "$CPU_BUSY_MAX" -lt 1 ]; then
+		error "CPU_BUSY_MAX must be a positive integer, got '$CPU_BUSY_MAX'"
 		rc=1
 	fi
 	for p in $KEEPAWAKE_PORTS; do
@@ -172,15 +184,18 @@ read_counter() {
 	fi
 }
 
-write_counter() {
+write_state() { # write_state FILE CONTENT
 	mkdir -p "$STATE_DIR" &&
-		printf '%s\n' "$1" >"$COUNTER_FILE.tmp" &&
-		mv -f "$COUNTER_FILE.tmp" "$COUNTER_FILE"
+		printf '%s\n' "$2" >"$1.tmp" &&
+		mv -f "$1.tmp" "$1"
 }
+
+write_counter() { write_state "$COUNTER_FILE" "$1"; }
 
 reset_counter() {
 	if ! write_counter 0; then
 		error "cannot write $COUNTER_FILE"
+		return 1
 	fi
 }
 
@@ -208,6 +223,81 @@ check_uptime() {
 	# Written so that a failing comparison counts as "not idle".
 	if ! [ "$up" -ge $((MIN_UPTIME_MIN * 60)) ]; then
 		REASON="uptime $((up / 60)) min is below MIN_UPTIME_MIN=$MIN_UPTIME_MIN"
+		return 1
+	fi
+	return 0
+}
+
+# session_listed ID: is ID (still) in the output of loginctl list-sessions?
+# Also true if that cannot be determined.
+session_listed() {
+	local out id
+	out=$(loginctl list-sessions --no-legend --no-pager 2>&1) || return 0
+	while read -r id _; do
+		[ "$id" != "$1" ] || return 0
+	done <<<"$out"
+	return 1
+}
+
+check_sessions() {
+	if ! command -v loginctl >/dev/null 2>&1; then
+		REASON="'loginctl' not found"
+		return 2
+	fi
+	local out id props line class state service type name found=""
+	if ! out=$(loginctl list-sessions --no-legend --no-pager 2>&1); then
+		REASON="'loginctl list-sessions' failed: $out"
+		return 2
+	fi
+	while read -r id _; do
+		[ -n "$id" ] || continue
+		if ! props=$(loginctl show-session "$id" --no-pager \
+			-p Class -p State -p Service -p Type -p Name 2>&1); then
+			# A short SSH command may have ended since the list was read.
+			session_listed "$id" || continue
+			REASON="'loginctl show-session $id' failed: $props"
+			return 2
+		fi
+		class="" state="" service="" type="" name=""
+		while IFS= read -r line; do
+			case $line in
+			Class=*) class=${line#*=} ;;
+			State=*) state=${line#*=} ;;
+			Service=*) service=${line#*=} ;;
+			Type=*) type=${line#*=} ;;
+			Name=*) name=${line#*=} ;;
+			esac
+		done <<<"$props"
+
+		case $class in
+		user | user-early | user-light | user-incomplete) ;;
+		# Login screen, cron and similar, per-user service managers.
+		greeter | lock-screen | background | background-light | manager | manager-early) continue ;;
+		*)
+			REASON="session $id has unexpected class '$class'"
+			return 2
+			;;
+		esac
+		case $state in
+		# "closing": logged out, but left-over processes still run. They
+		# count through their CPU load.
+		closing) continue ;;
+		opening | online | active) ;;
+		*)
+			REASON="session $id has unexpected state '$state'"
+			return 2
+			;;
+		esac
+		# NoMachine opens a "tty" session of its own for each connection, in
+		# addition to the desktop session. It is not a login: the connection
+		# itself is covered by KEEPAWAKE_PORTS.
+		if [ "$service" = nx ]; then
+			case $type in x11 | wayland | mir) ;; *) continue ;; esac
+		fi
+		found="$found${found:+, }$id (user $name, ${service:-unknown service}, $type, $state)"
+	done <<<"$out"
+	if [ -n "$found" ]; then
+		REASON="logged-in session: $found"
 		return 1
 	fi
 	return 0
@@ -331,6 +421,56 @@ check_gpu() {
 	return 0
 }
 
+# Average CPU load since the previous check, in percent of ONE core (as in
+# top: 100 = one core fully busy, on any machine). Covering the whole time
+# between two checks means short pauses in a job do not look like idleness.
+check_cpu() {
+	local label user nice system idle iowait irq softirq steal _
+	local v busy="" total="" cpus=0
+	while read -r label user nice system idle iowait irq softirq steal _; do
+		case $label in
+		cpu)
+			for v in "$user" "$nice" "$system" "$idle" "$iowait" "$irq" "$softirq" "$steal"; do
+				if ! is_num "$v" 15; then
+					REASON="unexpected content in $PROC_STAT"
+					return 2
+				fi
+			done
+			busy=$((user + nice + system + irq + softirq))
+			total=$((busy + idle + iowait + steal))
+			;;
+		cpu[0-9]*) cpus=$((cpus + 1)) ;;
+		esac
+	done 2>/dev/null <"$PROC_STAT"
+	if [ -z "$busy" ] || [ "$cpus" -eq 0 ]; then
+		REASON="cannot read CPU counters from $PROC_STAT"
+		return 2
+	fi
+
+	local old_busy="" old_total=""
+	if [ -r "$CPU_SAMPLE_FILE" ]; then
+		read -r old_busy old_total _ <"$CPU_SAMPLE_FILE" || true
+	fi
+	if ! write_state "$CPU_SAMPLE_FILE" "$busy $total"; then
+		REASON="cannot write $CPU_SAMPLE_FILE"
+		return 2
+	fi
+	if ! is_num "$old_busy" 16 || ! is_num "$old_total" 16; then
+		REASON="no earlier CPU sample to compare with (normal for the first check after boot or installation)"
+		return 2
+	fi
+	if ! [ "$total" -gt "$old_total" ] || ! [ "$busy" -ge "$old_busy" ]; then
+		REASON="CPU counters did not advance since the previous check"
+		return 2
+	fi
+	CPU_BUSY=$(((busy - old_busy) * 100 * cpus / (total - old_total)))
+	if ! [ "$CPU_BUSY" -lt "$CPU_BUSY_MAX" ]; then
+		REASON="CPU load ${CPU_BUSY}% of one core since the previous check is not below CPU_BUSY_MAX=${CPU_BUSY_MAX}%"
+		return 1
+	fi
+	return 0
+}
+
 # ---------- main ----------
 
 main() {
@@ -340,22 +480,28 @@ main() {
 		return 1
 	fi
 
-	local check rc=0
-	for check in check_stay_awake check_uptime check_ports check_ollama check_gpu; do
+	# Run all checks, also after a reason was found: the log then shows every
+	# reason, and the CPU sample is renewed at each check.
+	local check rc awake=0
+	for check in check_stay_awake check_uptime check_sessions check_ports check_ollama check_gpu check_cpu; do
 		REASON=""
 		"$check"
 		rc=$?
-		[ "$rc" -eq 0 ] || break
+		case $rc in
+		0) ;;
+		1)
+			info "not idle: $REASON"
+			awake=1
+			;;
+		*)
+			warn "check failed, treating as NOT idle: $REASON"
+			awake=1
+			;;
+		esac
 	done
-
-	if [ "$rc" -eq 1 ]; then
-		info "not idle: $REASON"
+	if [ "$awake" -ne 0 ]; then
 		reset_counter
-		return 0
-	elif [ "$rc" -ne 0 ]; then
-		warn "check failed, treating as NOT idle: $REASON"
-		reset_counter
-		return 0
+		return
 	fi
 
 	local count
@@ -366,7 +512,7 @@ main() {
 			error "cannot write $COUNTER_FILE"
 			return 1
 		fi
-		info "idle ($count/$IDLE_CHECKS)"
+		info "idle ($count/$IDLE_CHECKS), CPU load ${CPU_BUSY}% of one core"
 		return 0
 	fi
 

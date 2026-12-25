@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Test mock for loginctl. $MOCK_SESSIONS holds one session per line:
+#   ID CLASS STATE SERVICE TYPE USER   ("-" = empty value)
+# MOCK_LOGINCTL_FAIL=1: logind is unreachable. MOCK_SESSION_FAIL=ID:
+# show-session fails for ID although it stays listed. MOCK_SESSION_GONE=ID:
+# ID ends right after the first list-sessions call.
+if [ "${MOCK_LOGINCTL_FAIL:-0}" = 1 ]; then
+	echo "Failed to connect to bus: No such file or directory" >&2
+	exit 1
+fi
+gone_marker="${MOCK_CALLS:?MOCK_CALLS must be set}.session-gone"
+sessions=$(printf '%b' "${MOCK_SESSIONS-}")
+case "$*" in
+"list-sessions --no-legend --no-pager")
+	while read -r id _ _ _ _ user; do
+		[ -n "$id" ] || continue
+		if [ "$id" = "${MOCK_SESSION_GONE:-}" ] && [ -e "$gone_marker" ]; then continue; fi
+		printf '%7s 1000 %s seat0 tty2\n' "$id" "$user"
+	done <<<"$sessions"
+	: >"$gone_marker"
+	;;
+"show-session "*" --no-pager -p Class -p State -p Service -p Type -p Name")
+	if [ "$2" != "${MOCK_SESSION_FAIL:-}" ] && [ "$2" != "${MOCK_SESSION_GONE:-}" ]; then
+		while read -r id class state service type user; do
+			[ "$id" = "$2" ] || continue
+			# The real loginctl prints its own order, not the requested one.
+			printf 'Name=%s\nService=%s\nType=%s\nClass=%s\nState=%s\n' \
+				"${user#-}" "${service#-}" "${type#-}" "${class#-}" "${state#-}"
+			exit 0
+		done <<<"$sessions"
+	fi
+	echo "Failed to get session path: No session '$2' known" >&2
+	exit 1
+	;;
+*)
+	echo "mock loginctl: unexpected arguments: $*" >&2
+	exit 1
+	;;
+esac

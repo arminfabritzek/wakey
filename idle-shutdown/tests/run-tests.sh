@@ -2,8 +2,8 @@
 # Plain-bash tests for wod-idle-check, wod-stay-awake, install.sh and
 # uninstall.sh. No dependencies beyond bash and coreutils.
 #
-# Every external command the scripts use (curl, nvidia-smi, ss, systemctl)
-# is a mock from tests/mocks. PATH contains only the mocks and symlinks to
+# Every external command the scripts use (curl, loginctl, nvidia-smi, ss,
+# systemctl) is a mock from tests/mocks. PATH contains only the mocks and symlinks to
 # a fixed list of harmless coreutils, so the real systemctl cannot be
 # reached even on a machine that has one.
 
@@ -29,7 +29,10 @@ for tool in bash cat cut date dirname grep id install mkdir mv rm tr chmod; do
 done
 NO_GPU_MOCKS="$TMP/mocks-without-nvidia-smi"
 mkdir -p "$NO_GPU_MOCKS"
-for m in curl ss systemctl; do ln -s "$MOCKS/$m" "$NO_GPU_MOCKS/$m"; done
+for m in curl loginctl ss systemctl; do ln -s "$MOCKS/$m" "$NO_GPU_MOCKS/$m"; done
+NO_LOGINCTL_MOCKS="$TMP/mocks-without-loginctl"
+mkdir -p "$NO_LOGINCTL_MOCKS"
+for m in curl nvidia-smi ss systemctl; do ln -s "$MOCKS/$m" "$NO_LOGINCTL_MOCKS/$m"; done
 
 SANDBOX_PATH="$MOCKS:$SANDBOX_BIN"
 if [ "$(PATH=$SANDBOX_PATH type -P systemctl)" != "$MOCKS/systemctl" ]; then
@@ -79,12 +82,19 @@ setup() {
 	echo "3600.42 7000.00" >"$d/uptime"
 	UPTIME="$d/uptime"
 	cp "$SRC/idle.conf" "$CONF"
+	PROC_STAT="$d/stat"
+	CPU_LOAD=0 # percent of one core between two checks
+	CPU_BUSY=100000
+	CPU_IDLE=9000000
+	mkdir -p "$STATE"
+	echo "$CPU_BUSY $((CPU_BUSY + CPU_IDLE))" >"$STATE/cpu-sample"
 	TEST_PATH=$SANDBOX_PATH
 	export MOCK_OLLAMA_PS='{"models":[]}'
 	export MOCK_GPU_UTIL='0\n'
 	export MOCK_GPU_APPS=''
 	export MOCK_SS=''
 	export MOCK_CURL_FAIL=0 MOCK_NVSMI_FAIL=0
+	export MOCK_SESSIONS='' MOCK_LOGINCTL_FAIL=0 MOCK_SESSION_FAIL='' MOCK_SESSION_GONE=''
 	export MOCK_CALLS="$CALLS"
 	OUT=""
 	RC=0
@@ -97,13 +107,35 @@ conf() { # conf KEY VALUE: replace or append a setting
 	mv "$tmp" "$CONF"
 }
 
+# advance_cpu: 5 minutes pass on a 4-core machine (100 ticks per second and
+# core) with CPU_LOAD percent of one core busy, half of it as "nice" time.
+advance_cpu() {
+	local busy=$((300 * CPU_LOAD)) nice
+	CPU_BUSY=$((CPU_BUSY + busy))
+	CPU_IDLE=$((CPU_IDLE + 4 * 30000 - busy))
+	nice=$((CPU_BUSY / 2))
+	{
+		echo "cpu  $((CPU_BUSY - nice)) $nice 0 $((CPU_IDLE - 500)) 500 0 0 0 0 0"
+		for _ in 0 1 2 3; do echo "cpu$_ 1 1 1 1 1 1 1 0 0 0"; done
+		echo "intr 12345 0 0"
+	} >"$PROC_STAT"
+}
+
 run_check() {
+	advance_cpu
+	run_check_same_stat
+}
+
+run_check_same_stat() {
 	OUT=$(env -i PATH="$TEST_PATH" HOME="$TMP" \
 		WAKEY_IDLE_CONF="$CONF" WAKEY_STAY_AWAKE_FLAG="$FLAG" \
 		WAKEY_STATE_DIR="$STATE" WAKEY_UPTIME_FILE="$UPTIME" \
 		MOCK_OLLAMA_PS="$MOCK_OLLAMA_PS" MOCK_GPU_UTIL="$MOCK_GPU_UTIL" \
 		MOCK_GPU_APPS="$MOCK_GPU_APPS" MOCK_SS="$MOCK_SS" \
 		MOCK_CURL_FAIL="$MOCK_CURL_FAIL" MOCK_NVSMI_FAIL="$MOCK_NVSMI_FAIL" \
+		WAKEY_PROC_STAT="$PROC_STAT" MOCK_SESSIONS="$MOCK_SESSIONS" \
+		MOCK_LOGINCTL_FAIL="$MOCK_LOGINCTL_FAIL" \
+		MOCK_SESSION_FAIL="$MOCK_SESSION_FAIL" MOCK_SESSION_GONE="$MOCK_SESSION_GONE" \
 		MOCK_CALLS="$CALLS" ${JOURNAL_STREAM:+JOURNAL_STREAM=$JOURNAL_STREAM} \
 		bash "$SRC/wod-idle-check" 2>&1)
 	RC=$?
@@ -348,7 +380,229 @@ test_unreadable_uptime_is_not_idle() {
 	assert_out "cannot read"
 }
 
-# ---------- wod-idle-check: configuration ----------
+# ---------- wod-idle-check: logged-in sessions ----------
+
+# expect_awake SESSIONS TEXT: with these sessions the machine must stay on.
+expect_awake() {
+	prime_counter
+	conf DRY_RUN 0
+	conf IDLE_CHECKS 1
+	export MOCK_SESSIONS="$1"
+	run_check
+	assert_rc 0
+	assert_out "$2"
+	assert_counter 0
+	assert_no_systemctl
+}
+
+# expect_idle SESSIONS: these sessions must not keep the machine on.
+expect_idle() {
+	export MOCK_SESSIONS="$1"
+	run_check
+	assert_rc 0
+	assert_out "idle (1/6)"
+	assert_not_out "not idle"
+	assert_not_out "check failed"
+}
+
+test_desktop_without_connection_keeps_awake() {
+	# As on 2026-12-25: NoMachine window closed, no connection, no load.
+	expect_awake '4 user active gdm-password x11 alice' \
+		"not idle: logged-in session: 4 (user alice, gdm-password, x11, active)"
+}
+
+test_wayland_or_inactive_desktop_keeps_awake() {
+	expect_awake '4 user online gdm-password wayland alice' "logged-in session: 4 "
+	setup "$CURRENT (autologin)"
+	expect_awake '2 user active gdm-autologin x11 alice' "logged-in session: 2 "
+}
+
+test_ssh_login_session_keeps_awake() {
+	expect_awake '8 user active sshd tty alice' \
+		"not idle: logged-in session: 8 (user alice, sshd, tty, active)"
+}
+
+test_session_starting_up_keeps_awake() {
+	expect_awake '8 user opening sshd tty alice' "logged-in session: 8 "
+}
+
+test_login_screen_is_idle() {
+	expect_idle 'c1 greeter active gdm-launch-environment x11 gdm'
+}
+
+test_cron_and_background_sessions_are_idle() {
+	expect_idle '3 background active cron unspecified alice\n5 background-light active - unspecified bob\n6 manager active systemd-user unspecified alice'
+}
+
+test_closing_session_is_idle() {
+	expect_idle '35 user closing sshd tty alice\n36 user closing gdm-password x11 alice'
+}
+
+test_nomachine_helper_session_is_idle() {
+	expect_idle 'c2 user active nx tty alice'
+}
+
+test_nomachine_virtual_desktop_keeps_awake() {
+	expect_awake 'c2 user active nx x11 alice' "logged-in session: c2 "
+}
+
+test_all_user_sessions_are_listed() {
+	expect_awake 'c1 greeter online gdm-launch-environment x11 gdm\n4 user active gdm-password x11 alice\n7 user closing sshd tty alice\n8 user active sshd tty bob' \
+		"logged-in session: 4 (user alice, gdm-password, x11, active), 8 (user bob, sshd, tty, active)"
+}
+
+test_logout_makes_it_idle_again() {
+	export MOCK_SESSIONS='4 user active gdm-password x11 alice'
+	run_check
+	assert_out "not idle: logged-in session"
+	export MOCK_SESSIONS='c3 greeter active gdm-launch-environment x11 gdm'
+	run_check
+	assert_out "idle (1/6)"
+}
+
+test_session_without_user_service_or_class_is_not_idle() {
+	expect_awake '4 user active - tty alice' "4 (user alice, unknown service, tty, active)"
+	setup "$CURRENT (class)"
+	expect_awake '4 - active x tty alice' "check failed, treating as NOT idle: session 4 has unexpected class ''"
+	setup "$CURRENT (new class)"
+	expect_awake '4 novel active x tty alice' "session 4 has unexpected class 'novel'"
+	setup "$CURRENT (state)"
+	expect_awake '4 user novel x tty alice' "session 4 has unexpected state 'novel'"
+}
+
+test_logind_failure_is_not_idle() {
+	export MOCK_LOGINCTL_FAIL=1
+	expect_awake '' "check failed, treating as NOT idle: 'loginctl list-sessions' failed: Failed to connect to bus"
+}
+
+test_loginctl_missing_is_not_idle() {
+	TEST_PATH="$NO_LOGINCTL_MOCKS:$SANDBOX_BIN"
+	expect_awake '' "check failed, treating as NOT idle: 'loginctl' not found"
+}
+
+test_unreadable_session_is_not_idle() {
+	export MOCK_SESSION_FAIL=9
+	expect_awake '9 user active sshd tty alice' "check failed, treating as NOT idle: 'loginctl show-session 9' failed"
+}
+
+test_session_that_just_ended_is_skipped() {
+	export MOCK_SESSION_GONE=9
+	expect_idle '9 user active sshd tty alice'
+}
+
+# ---------- wod-idle-check: CPU load ----------
+
+test_cpu_job_without_connection_keeps_awake() {
+	prime_counter
+	conf DRY_RUN 0
+	conf IDLE_CHECKS 1
+	CPU_LOAD=100 # one core, e.g. a single detached test process
+	run_check
+	assert_rc 0
+	assert_out "not idle: CPU load 100% of one core since the previous check is not below CPU_BUSY_MAX=50%"
+	assert_counter 0
+	assert_no_systemctl
+	CPU_LOAD=0 # job finished
+	run_check
+	assert_out "running 'systemctl poweroff'"
+}
+
+test_cpu_load_of_closed_ssh_session_keeps_awake() {
+	export MOCK_SESSIONS='35 user closing sshd tty alice'
+	CPU_LOAD=400
+	run_check
+	assert_out "not idle: CPU load 400% of one core"
+	assert_not_out "logged-in session"
+}
+
+test_cpu_threshold_is_exclusive_and_configurable() {
+	CPU_LOAD=50
+	run_check
+	assert_out "not idle: CPU load 50%"
+	CPU_LOAD=49
+	run_check
+	assert_out "idle (1/6), CPU load 49% of one core"
+	conf CPU_BUSY_MAX 200
+	CPU_LOAD=199
+	run_check
+	assert_out "idle (2/6), CPU load 199% of one core"
+	CPU_LOAD=200
+	run_check
+	assert_out "not idle: CPU load 200%"
+}
+
+test_first_cpu_sample_is_not_idle() {
+	prime_counter
+	rm -f "$STATE/cpu-sample"
+	run_check
+	assert_rc 0
+	assert_out "check failed, treating as NOT idle: no earlier CPU sample"
+	assert_counter 0
+	run_check
+	assert_out "idle (1/6)"
+}
+
+test_cpu_sample_is_renewed_while_kept_awake() {
+	# The load must be measured since the last check, not since the last
+	# idle one: 5 busy minutes under the flag must not count afterwards.
+	touch "$FLAG"
+	CPU_LOAD=400
+	run_check
+	rm -f "$FLAG"
+	CPU_LOAD=0
+	run_check
+	assert_out "idle (1/6), CPU load 0%"
+}
+
+test_bad_cpu_counters_are_not_idle() {
+	prime_counter
+	run_check
+	run_check_same_stat
+	assert_out "check failed, treating as NOT idle: CPU counters did not advance"
+	assert_counter 0
+	echo "99999999999 999999999999" >"$STATE/cpu-sample"
+	run_check
+	assert_out "CPU counters did not advance"
+	echo "garbage" >"$STATE/cpu-sample"
+	run_check
+	assert_out "no earlier CPU sample"
+	echo "cpu  1 2 x 4 5 6 7 8 0 0" >"$PROC_STAT"
+	run_check_same_stat
+	assert_out "check failed, treating as NOT idle: unexpected content in $PROC_STAT"
+	echo "intr 1" >"$PROC_STAT"
+	run_check_same_stat
+	assert_out "cannot read CPU counters from $PROC_STAT"
+	rm -f "$PROC_STAT"
+	run_check_same_stat
+	assert_out "cannot read CPU counters from $PROC_STAT"
+	assert_counter 0
+}
+
+# ---------- wod-idle-check: log and configuration ----------
+
+test_every_reason_is_logged() {
+	touch "$FLAG"
+	export MOCK_SESSIONS='4 user active gdm-password x11 alice'
+	CPU_LOAD=300
+	run_check
+	assert_out "not idle: stay-awake flag"
+	assert_out "not idle: logged-in session: 4 "
+	assert_out "not idle: CPU load 300%"
+}
+
+test_old_config_without_cpu_setting_works() {
+	conf CPU_BUSY_MAX 1
+	grep -v '^CPU_BUSY_MAX=' "$CONF" >"$CONF.old"
+	mv "$CONF.old" "$CONF"
+	CPU_LOAD=49
+	run_check
+	assert_rc 0
+	assert_out "idle (1/6)"
+	assert_not_out "unknown setting"
+	CPU_LOAD=50
+	run_check
+	assert_out "not below CPU_BUSY_MAX=50%"
+}
 
 test_invalid_config_never_acts() {
 	prime_counter
@@ -378,6 +632,7 @@ test_huge_or_octal_numbers_never_act() {
 	local kv
 	for kv in IDLE_CHECKS=99999999999999999999 GPU_UTIL_MAX=99999999999999999999 \
 		MIN_UPTIME_MIN=99999999999999999999 MIN_UPTIME_MIN=08 IDLE_CHECKS=010 \
+		CPU_BUSY_MAX=99999999999999999999 CPU_BUSY_MAX=050 CPU_BUSY_MAX=0 CPU_BUSY_MAX=x \
 		KEEPAWAKE_PORTS=99999999999999999999; do
 		setup "$CURRENT ($kv)"
 		conf DRY_RUN 0
